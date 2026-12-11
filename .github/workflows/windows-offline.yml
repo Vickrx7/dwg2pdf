@@ -62,13 +62,34 @@ jobs:
           $venv = Join-Path $env:RUNNER_TEMP 'plotset-smoke'
           python -m venv $venv
           $python = Join-Path $venv 'Scripts/python.exe'
-          & $python -m pip --isolated install --no-index --only-binary=:all: --find-links $wheels plotset==0.1.0
-          & $python -m pip check
+          function Confirm-OfflinePip([string[]] $Arguments) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $log = & $python -m pip @Arguments 2>&1
+            $code = $LASTEXITCODE
+            $log | Write-Output
+            if ($code -ne 0) {
+              $reason = ($log | Select-Object -Last 5) -join ' '
+              Write-Output "::error::Offline pip failed ($code). $reason"
+              throw 'Offline pip verification failed.'
+            }
+          }
+          Confirm-OfflinePip @('--isolated', 'install', '--no-index', '--only-binary=:all:', '--find-links', $wheels, 'plotset==0.1.0')
+          Confirm-OfflinePip @('check')
           if (-not (Test-Path -LiteralPath (Join-Path $venv 'Scripts/plotset.exe'))) {
             throw 'The installed wheel did not create the Plotset launcher.'
           }
 
           @'
+          import sys
+          import traceback
+          def report_error(exc_type, error, tb):
+              traceback.print_exception(exc_type, error, tb)
+              frames = traceback.extract_tb(tb)
+              frame = frames[-1] if frames else None
+              location = f"{frame.name}:{frame.lineno}" if frame else "startup"
+              message = str(error).replace(chr(10), " ").replace(chr(13), " ")
+              print(f"::error::{location}: {exc_type.__name__}: {message}", flush=True)
+          sys.excepthook = report_error
           from pathlib import Path
           from tempfile import TemporaryDirectory
 
