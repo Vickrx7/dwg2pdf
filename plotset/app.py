@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from PySide6.QtCore import QSettings, QThread, QTimer, Qt, Slot
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -30,12 +30,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .cad import convert_dwg, convert_dxf
 from .documents import Sheet, pdf_sheets, write_book, write_separate
 from .project import open_project, save_project
+from .replot import CAD_SUFFIXES, render_cad_sheets, replot_sheets
 from .widgets import SHEET_ROLE, STYLE, PagePreview, SheetList
 
-SUPPORTED = {".dwg", ".dxf", ".pdf"}
+SUPPORTED = CAD_SUFFIXES | {".pdf"}
 IMPORT_FILTER = "Drawings and PDFs (*.dwg *.DWG *.dxf *.DXF *.pdf *.PDF)"
 PROJECT_FILTER = "Plotset projects (*.plotset)"
 DRAWING_NOTE = (
@@ -222,6 +222,18 @@ class MainWindow(QWidget):
         self.add_action(menu, "Save project…", self.save_set, QKeySequence.StandardKey.Save)
         self.add_action(menu, "Save project as…", lambda: self.save_set(save_as=True), QKeySequence.StandardKey.SaveAs)
         menu.addSeparator()
+        styles = menu.addMenu("CAD plot style")
+        style_group = QActionGroup(styles)
+        use_black_ink = self.settings.value("cadMonochrome", True, bool)
+        for title, monochrome in (("Black and white", True), ("Original colours", False)):
+            action = styles.addAction(title)
+            action.setCheckable(True)
+            action.setData(monochrome)
+            style_group.addAction(action)
+            action.setChecked(monochrome == use_black_ink)
+        style_group.triggered.connect(self.choose_plot_style)
+        styles.addSeparator()
+        self.replot_action = styles.addAction("Apply to current CAD sheets", self.replot_current)
         self.add_action(menu, "Select DWG converter…", self.choose_converter)
         self.add_action(menu, "Use default DWG converter", self.reset_converter)
         self.project_actions.setMenu(menu)
@@ -360,7 +372,9 @@ class MainWindow(QWidget):
         self.sheet_list.setDragEnabled(not busy)
         self.position_label.setText(f"Sheet {current + 1} of {count}" if current >= 0 else "No sheet selected")
         self.sheet_heading.setText(f"Sheets  {count}" if count else "Sheets")
-        sources = len({sheet.source for sheet in self.sheets()})
+        paths = {sheet.source for sheet in self.sheets()}
+        self.replot_action.setEnabled(not busy and any(path.suffix.lower() in CAD_SUFFIXES for path in paths))
+        sources = len(paths)
         summary = f"{count} {'sheet' if count == 1 else 'sheets'} · {sources} {'source file' if sources == 1 else 'source files'}"
         self.status_label.setText(self.busy_text or self.status_text or summary)
 
@@ -468,11 +482,39 @@ class MainWindow(QWidget):
         self.settings.remove("librecad")
         self.set_status("Using the default DWG converter.")
 
+    def choose_plot_style(self, action: QAction):
+        self.settings.setValue("cadMonochrome", action.data())
+        status = f"New CAD imports will use {action.text().lower()}."
+        if self.replot_action.isEnabled():
+            status += " Choose Apply to current CAD sheets to update this set."
+        self.set_status(status)
+
+    def cad_options(self) -> tuple[str | None, bool]:
+        selected = self.settings.value("librecad", "", str)
+        converter = os.environ.get("PLOTSET_LIBRECAD") or (selected if Path(selected).is_file() else None)
+        return converter, self.settings.value("cadMonochrome", True, bool)
+
+    def replot_current(self):
+        if self.job is not None or not self.replot_action.isEnabled():
+            return
+        sheets = self.sheets()
+        row = self.sheet_list.currentRow()
+        converter, monochrome = self.cad_options()
+
+        def apply(updated: list[Sheet]):
+            self.replace_sheets(updated, updated[row] if row >= 0 else None)
+            self.mark_dirty()
+            self.set_status("Updated CAD sheets in " + ("black and white." if monochrome else "their original colours."))
+
+        self.start_job(
+            "Replotting CAD sheets from the original drawings…",
+            lambda: replot_sheets(sheets, Path(self.cache.name), converter, monochrome), apply,
+        )
+
     def import_files(self, paths: list[Path]):
         if not paths or self.job is not None:
             return
-        selected = self.settings.value("librecad", "", str)
-        converter = os.environ.get("PLOTSET_LIBRECAD") or (selected if Path(selected).is_file() else None)
+        converter, monochrome = self.cad_options()
         root = Path(self.cache.name)
         import_root = Path(mkdtemp(prefix="import-", dir=root))
 
@@ -488,19 +530,8 @@ class MainWindow(QWidget):
                         cached = directory / "input.pdf"
                         shutil.copyfile(source, cached)
                         converted = pdf_sheets(source, cached)
-                    elif suffix in {".dwg", ".dxf"}:
-                        pages = (
-                            convert_dwg(source, directory, converter or None)
-                            if suffix == ".dwg"
-                            else convert_dxf(source, directory)
-                        )
-                        converted = [
-                            sheet
-                            for title, pdf in pages
-                            for sheet in pdf_sheets(
-                                source, pdf, source.stem if suffix == ".dxf" and title == "Model" else title
-                            )
-                        ]
+                    elif suffix in CAD_SUFFIXES:
+                        converted = render_cad_sheets(source, directory, converter, monochrome)
                     else:
                         raise ValueError("Choose a DWG, DXF, or PDF file.")
                     results.append((source, converted))
@@ -514,7 +545,7 @@ class MainWindow(QWidget):
         results, errors = result
         added = []
         for source, sheets in results:
-            if source.suffix.lower() in {".dwg", ".dxf"} and len(sheets) > 1:
+            if source.suffix.lower() in CAD_SUFFIXES and len(sheets) > 1:
                 choices = LayoutDialog(source, sheets, self)
                 if choices.exec() != QDialog.DialogCode.Accepted:
                     continue

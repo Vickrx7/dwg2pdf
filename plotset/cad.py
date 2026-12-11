@@ -101,13 +101,41 @@ def _verify_pdf(
         raise RuntimeError("The converter did not produce a readable PDF.") from error
 
 
-def _render_dxf(drawing: Drawing, layout: Layout, output: Path) -> None:
+def _render_dxf(drawing: Drawing, layout: Layout, output: Path, monochrome: bool) -> None:
+    import numpy as np
     from ezdxf.addons.drawing import Frontend, RenderContext
+    from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
     from ezdxf.addons.drawing.layout import Margins, Page
     from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-    from ezdxf.addons.drawing.properties import LayoutProperties
     from matplotlib.backends.backend_pdf import FigureCanvasPdf
     from matplotlib.figure import Figure
+    from PIL import Image
+
+    class PlotFrontend(Frontend):
+        def draw_simple_mtext(self, mtext, properties):
+            # ezdxf's simple text renderer does not draw background masks.
+            if mtext.dxf.get("bg_fill", 0):
+                self.draw_complex_mtext(mtext, properties)
+            else:
+                super().draw_simple_mtext(mtext, properties)
+
+    class PlotBackend(MatplotlibBackend):
+        def draw_filled_polygon(self, points, properties):
+            # ezdxf's BLACK policy also recolors wipeout and text-mask fills.
+            # Restore those fills to paper white without recoloring the text.
+            entity = self.current_entity
+            if monochrome and entity is not None and entity.dxftype() in {
+                "WIPEOUT", "MTEXT", "ATTRIB", "ATTDEF"
+            }:
+                properties = properties._replace(color="#ffffff")
+            super().draw_filled_polygon(points, properties)
+
+        def draw_image(self, image_data, properties):
+            if monochrome:
+                pixels = image_data.image
+                gray = np.asarray(Image.fromarray(pixels).convert("L"))
+                pixels[:, :, :3] = gray[:, :, None]
+            super().draw_image(image_data, properties)
 
     # Use the layout's paper dimensions, including its stored page orientation.
     # Model space and layouts with unusable page settings use A3 landscape.
@@ -137,13 +165,13 @@ def _render_dxf(drawing: Drawing, layout: Layout, output: Path) -> None:
             (height - top - bottom) / height,
         ]
         axes = figure.add_axes(plot_area)
-        layout_colors = LayoutProperties.from_layout(layout)
-        layout_colors.set_colors("#ffffff")
+        config = Configuration(
+            background_policy=BackgroundPolicy.WHITE,
+            color_policy=ColorPolicy.BLACK if monochrome else ColorPolicy.COLOR,
+        )
         try:
-            backend = MatplotlibBackend(axes, adjust_figure=False)
-            Frontend(RenderContext(drawing), backend).draw_layout(
-                layout, layout_properties=layout_colors
-            )
+            backend = PlotBackend(axes, adjust_figure=False)
+            PlotFrontend(RenderContext(drawing), backend, config=config).draw_layout(layout)
             if not axes.has_data():
                 raise ValueError("The layout has no geometry this converter can draw.")
             FigureCanvasPdf(figure).print_pdf(output)
@@ -153,7 +181,7 @@ def _render_dxf(drawing: Drawing, layout: Layout, output: Path) -> None:
 
 
 def convert_dxf(
-    source: Path, directory: Path, layouts: list[str] | None = None
+    source: Path, directory: Path, layouts: list[str] | None = None, *, monochrome: bool = True
 ) -> list[tuple[str, Path]]:
     """Fit each selected DXF layout onto its own vector PDF sheet."""
     drawing = _read_dxf(source)
@@ -174,7 +202,7 @@ def convert_dxf(
         for index, layout in enumerate(selected, start=1):
             output = work / f"sheet-{index:03d}.pdf"
             try:
-                _render_dxf(drawing, layout, output)
+                _render_dxf(drawing, layout, output, monochrome)
             except Exception as error:
                 raise RuntimeError(f'Could not render layout "{layout.name}": {error}') from error
             results.append((layout.name, output))
@@ -194,6 +222,11 @@ def _portable_dwg2dxf() -> Path | None:
         if converter.is_file():
             return converter
     return None
+
+
+def _find_libredwg() -> str | None:
+    portable = _portable_dwg2dxf()
+    return str(portable) if portable else shutil.which("dwg2dxf")
 
 
 def _run_dwg_converter(
@@ -243,23 +276,25 @@ def _run_dwg_converter(
             raise RuntimeError(message)
 
 
-def _convert_with_libredwg(source: Path, directory: Path, command: str) -> list[tuple[str, Path]]:
+def _convert_dwg_via_dxf(
+    source: Path, directory: Path, command: list[str], converter: str, monochrome: bool
+) -> list[tuple[str, Path]]:
     directory.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="dwg-", dir=directory) as temporary:
         intermediate = Path(temporary).resolve() / "drawing.dxf"
-        # dwg2dxf reports recoverable warnings on stderr with a successful exit.
+        # LibreDWG can report recoverable warnings on stderr with a successful exit.
         _run_dwg_converter(
-            [command, "-o", str(intermediate), str(source)], source, intermediate, "LibreDWG"
+            [*command, "-o", str(intermediate), str(source)], source, intermediate, converter
         )
         try:
-            sheets = convert_dxf(intermediate, directory)
+            sheets = convert_dxf(intermediate, directory, monochrome=monochrome)
         except (ValueError, OSError, RuntimeError) as error:
             raise RuntimeError(f'Could not render the DXF from "{source.name}": {error}') from error
     return [(source.stem if name == "Model" else name, pdf) for name, pdf in sheets]
 
 
 def convert_dwg(
-    source: Path, directory: Path, executable: str | None = None
+    source: Path, directory: Path, executable: str | None = None, *, monochrome: bool = True
 ) -> list[tuple[str, Path]]:
     """Convert a DWG locally using LibreCAD or LibreDWG and the DXF renderer."""
     source = _source_file(source)
@@ -270,10 +305,8 @@ def convert_dwg(
                 "Could not find the selected DWG converter. Select an installed converter "
                 "or clear the selection to use automatic discovery."
             )
-    elif portable := _portable_dwg2dxf():
-        command = str(portable)
     else:
-        command = shutil.which("dwg2dxf") or shutil.which("librecad")
+        command = _find_libredwg() or shutil.which("librecad")
         if not command:
             hint = (
                 r" Extract the official LibreDWG Windows ZIP into %LOCALAPPDATA%\Plotset\LibreDWG"
@@ -287,16 +320,41 @@ def convert_dwg(
 
     command = os.path.abspath(command)
     if Path(command).name.lower() in {"dwg2dxf", "dwg2dxf.exe"}:
-        return _convert_with_libredwg(source, directory, command)
+        return _convert_dwg_via_dxf(source, directory, [command], "LibreDWG", monochrome)
 
-    with _conversion_directory(directory) as work:
-        output = work / "sheet-001.pdf"
-        _run_dwg_converter(
-            [command, "dwg2pdf", "-a", "-z", "1x1", "-o", str(output), str(source)],
-            source,
-            output,
-            "LibreCAD",
-            "Check that this build supports the dwg2pdf command.",
+    # LibreCAD's direct PDF monochrome flag can leave colored entities. Using its
+    # DXF export for both styles gives matching geometry and layouts.
+    try:
+        return _convert_dwg_via_dxf(
+            source, directory, [command, "dwg2dxf", "-V", "r2018"], "LibreCAD", monochrome
         )
-        _verify_pdf(output)
+    except (RuntimeError, OSError) as dxf_error:
+        if monochrome:
+            fallback = _find_libredwg()
+            if fallback:
+                try:
+                    return _convert_dwg_via_dxf(
+                        source, directory, [os.path.abspath(fallback)], "LibreDWG", monochrome
+                    )
+                except (RuntimeError, OSError) as fallback_error:
+                    raise RuntimeError(f"{dxf_error}\n{fallback_error}") from fallback_error
+            raise RuntimeError(
+                f"{dxf_error}\nBlack-and-white plotting requires a LibreCAD build "
+                "with a working dwg2dxf command or a LibreDWG converter."
+            ) from dxf_error
+
+        # Older custom builds can still plot original drawing colors directly.
+        try:
+            with _conversion_directory(directory) as work:
+                output = work / "sheet-001.pdf"
+                _run_dwg_converter(
+                    [command, "dwg2pdf", "-a", "-z", "1x1", "-o", str(output), str(source)],
+                    source,
+                    output,
+                    "LibreCAD",
+                    "Check that this build supports the dwg2pdf command.",
+                )
+                _verify_pdf(output)
+        except (RuntimeError, OSError) as pdf_error:
+            raise RuntimeError(f"DXF conversion: {dxf_error}\nPDF conversion: {pdf_error}") from pdf_error
     return [(source.stem, output)]

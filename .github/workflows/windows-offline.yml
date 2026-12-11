@@ -49,7 +49,9 @@ jobs:
           }
           '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1') -Encoding utf8
 
-      - name: Freeze Plotset and its Python dependencies
+      - name: Verify CAD plot styles and freeze Plotset
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           . (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1')
           try {
@@ -60,6 +62,19 @@ jobs:
             $python = Join-Path $venv 'Scripts/python.exe'
             Invoke-Checked $python @('-m', 'pip', 'install', '--only-binary=:all:', '.', 'pyinstaller==6.22.3', 'PySide6==6.12.1')
             Invoke-Checked $python @('-m', 'pip', 'check')
+            Invoke-Checked $python @('-m', 'unittest', 'discover', '-s', 'tests')
+            $fixture = Join-Path $env:RUNNER_TEMP 'Plotset colour sample.dxf'
+            $makeFixture = @'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "tests")
+          from test_plot_colors import make_drawing
+
+          make_drawing(Path(sys.argv[1]))
+          '@
+            Invoke-Checked $python @('-c', $makeFixture, $fixture)
+
             Invoke-Checked $python @(
               '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--name', 'Plotset',
               '--paths', $env:GITHUB_WORKSPACE, '--distpath', $dist, '--workpath', $work, '--specpath', $work,
@@ -92,6 +107,11 @@ jobs:
           Use Import files to add DWG, DXF, and PDF files. Select a sheet to preview,
           arrange sheets in the left pane, then export an ordered PDF book or
           individual sheets. Conversion and export run locally.
+
+          Under Project > CAD plot style, choose Black and white or Original colours
+          for newly imported CAD drawings. Use Apply to current CAD sheets in the
+          same menu to regenerate existing CAD sheets when their original drawings
+          are available.
 
           The LibreDWG converter is included. Review the preview for CAD drawings
           with external references, custom fonts, or complex paper-space layouts.
@@ -128,7 +148,7 @@ jobs:
           $archive = Join-Path $env:RUNNER_TEMP 'Plotset-Windows-x64.zip'
           Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive
 
-      - name: Verify the portable application from a fresh extraction
+      - name: Verify real DWG and coloured DXF from a fresh extraction
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
@@ -165,31 +185,56 @@ jobs:
             }
 
             # Launch the relocated executable without the build environment on PATH.
+            $buildPath = $env:PATH
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             $env:LOCALAPPDATA = Join-Path $validation 'LocalAppData'
             New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
             Remove-Item Env:PYTHONHOME, Env:PYTHONPATH, Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
-            $process = Start-Process -FilePath $exe -WorkingDirectory $validation -PassThru `
-              -ArgumentList ('--smoke-test "{0}" "{1}"' -f $fixture, $validation)
-            if (-not $process.WaitForExit(240000)) {
-              Stop-Process -Id $process.Id -Force
-              throw 'The relocated Plotset smoke test timed out.'
+
+            function Confirm-PortableExport([string] $Source, [string] $OutputDirectory) {
+              $process = Start-Process -FilePath $exe -WorkingDirectory $validation -PassThru `
+                -ArgumentList ('--smoke-test "{0}" "{1}"' -f $Source, $OutputDirectory)
+              if (-not $process.WaitForExit(240000)) {
+                Stop-Process -Id $process.Id -Force
+                throw "The relocated Plotset smoke test timed out for $Source."
+              }
+              $report = Join-Path $OutputDirectory 'smoke-result.txt'
+              $result = if (Test-Path -LiteralPath $report -PathType Leaf) {
+                Get-Content -LiteralPath $report -Raw
+              } else {
+                'Plotset did not write a smoke report.'
+              }
+              Write-Output $result
+              if ($process.ExitCode -ne 0 -or $result -notmatch '(?m)^PASS\b') {
+                throw "The relocated Plotset executable failed for $Source (exit code $($process.ExitCode)). $result"
+              }
+              $book = Get-Item -LiteralPath (Join-Path $OutputDirectory 'book.pdf')
+              $sheets = @(Get-ChildItem -LiteralPath (Join-Path $OutputDirectory 'sheets') -Filter '*.pdf' -File)
+              if ($book.Length -eq 0 -or $sheets.Count -lt 1 -or ($sheets | Where-Object { $_.Length -eq 0 })) {
+                throw "The relocated Plotset smoke test did not write the book and sheet PDFs for $Source."
+              }
             }
-            $report = Join-Path $validation 'smoke-result.txt'
-            $result = if (Test-Path -LiteralPath $report -PathType Leaf) {
-              Get-Content -LiteralPath $report -Raw
-            } else {
-              'Plotset did not write a smoke report.'
-            }
-            Write-Output $result
-            if ($process.ExitCode -ne 0 -or $result -notmatch '(?m)^PASS\b') {
-              throw "The relocated Plotset executable failed (exit code $($process.ExitCode)). $result"
-            }
-            $book = Get-Item -LiteralPath (Join-Path $validation 'book.pdf')
-            $sheets = @(Get-ChildItem -LiteralPath (Join-Path $validation 'sheets') -Filter '*.pdf' -File)
-            if ($book.Length -eq 0 -or $sheets.Count -lt 1 -or ($sheets | Where-Object { $_.Length -eq 0 })) {
-              throw 'The relocated Plotset smoke test did not write the book and sheet PDFs.'
-            }
+
+            Confirm-PortableExport $fixture (Join-Path $validation 'DWG')
+            $colourOutput = Join-Path $validation 'Colour DXF'
+            Confirm-PortableExport (Join-Path $env:RUNNER_TEMP 'Plotset colour sample.dxf') $colourOutput
+            $env:PATH = $buildPath
+
+            $python = Join-Path $env:RUNNER_TEMP 'plotset-build-venv/Scripts/python.exe'
+            $checkOutput = @'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "tests")
+          from test_plot_colors import assert_black_vector_pdf
+
+          output = Path(sys.argv[1])
+          assert_black_vector_pdf(output / "book.pdf")
+          for sheet in (output / "sheets").glob("*.pdf"):
+              assert_black_vector_pdf(sheet)
+          print("Portable Plotset exported black vector linework from the coloured DXF.")
+          '@
+            Invoke-Checked $python @('-c', $checkOutput, $colourOutput)
           } catch {
             Write-FailureAnnotation 'Portable Windows smoke test' $_
             throw
@@ -203,4 +248,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $archive = Join-Path $env:RUNNER_TEMP 'Plotset-Windows-x64.zip'
           $version = $env:GITHUB_REF_NAME -replace '^plotset-v', '' -replace '-win312$', ''
-          gh release create $env:GITHUB_REF_NAME $archive --verify-tag --title "Plotset $version Windows x64" --notes 'Extract the ZIP and open Plotset.exe. Includes the local DWG converter, DXF rendering, and PDF export.'
+          $asset = Join-Path $env:RUNNER_TEMP "Plotset-$version-Windows-x64.zip"
+          Move-Item -LiteralPath $archive -Destination $asset
+          gh release create $env:GITHUB_REF_NAME $asset --verify-tag --title "Plotset $version Windows x64" --notes 'Extract the ZIP and open Plotset.exe. Under Project > CAD plot style, choose Black and white or Original colours for newly imported CAD drawings. Use Apply to current CAD sheets to update a set when its original drawings are available.'
