@@ -2,6 +2,14 @@
 
 Plotset is a desktop app for assembling drawing sets. Import DWG, DXF, or PDF files, arrange the sheets in the left pane, and preview the selected sheet on the right. Export the current order as one PDF book or as individual PDFs. After setup, conversion and export run locally without an account or a network connection.
 
+## Run on Windows x64
+
+1. Download **Plotset-Windows-x64.zip** from the [Windows release](https://github.com/Vickrx7/dwg2pdf/releases/latest).
+2. Right-click the ZIP and select **Extract All**. Choose a permanent folder in your user profile. Keep the extracted files together.
+3. Double-click **Plotset.exe**. To add or update your desktop shortcut, double-click **Create Plotset Shortcut.cmd** in the same folder.
+
+The ZIP includes Python, the Qt interface, the PDF and DXF libraries, and the LibreDWG converter. A standard Windows account can run the extracted copy offline.
+
 ## Install and run from source
 
 Install [Python 3.11 or newer](https://www.python.org/downloads/), open a terminal in this folder, and run the commands for your operating system. The dependency install needs Internet access. Run the app again with the final command.
@@ -24,26 +32,15 @@ python3 -m venv .venv
 
 On Linux, run these commands from a desktop session. Qt uses the system's display libraries as well as the Python packages installed above.
 
-## Enable DWG import
+### DWG conversion for source installations
 
-Install a [DWG-enabled LibreCAD development build](https://github.com/LibreCAD/LibreCAD/releases/tag/continuous) for your operating system. The converter must provide the `dwg2pdf` subcommand. Some LibreCAD builds include only the DXF converter. Use the **LibreCAD** setting in Plotset to select the executable, place the executable on your `PATH`, or set `PLOTSET_LIBRECAD` before launching Plotset.
+Install GNU LibreDWG's `dwg2dxf` on your PATH, or use **Project → Select DWG converter** to locate the executable. Plotset can also use a LibreCAD build with the `dwg2pdf` command. The legacy `PLOTSET_LIBRECAD` environment variable overrides converter selection. Use **Project → Use default DWG converter** to clear a saved selection.
 
-```powershell
-$env:PLOTSET_LIBRECAD = 'C:\Path\To\LibreCAD\librecad.exe'
-.\.venv\Scripts\plotset.exe
-```
-
-```sh
-PLOTSET_LIBRECAD="/absolute/path/to/librecad" .venv/bin/plotset
-```
-
-On macOS, point to the executable inside the app bundle. On Linux, an AppImage must be executable and runnable on your system. Use the same binary you configure in Plotset to verify support with `<librecad executable> dwg2pdf --help`. PDF and DXF import work independently of LibreCAD.
-
-DWG import uses a single fit-to-page plot per drawing. For DWGs with several named paper-space layouts, export those sheets from AutoCAD as a PDF and import that PDF. Check the preview and scale for CAD drawings that rely on external references, custom fonts, or printer-specific plot styles.
+The Windows portable app automatically locates its bundled `LibreDWG/dwg2dxf.exe`. Plotset converts each DWG to a temporary DXF, renders populated paper-space layouts or the model space, then removes the temporary DXF. The optional LibreCAD backend produces one fit-to-page PDF per drawing. Review external references, custom fonts and plot styles in the preview. For precisely scaled output, import a PDF plotted to scale in the originating CAD program.
 
 ## Assemble a drawing set
 
-1. Select **Import files** and choose one or more drawings or PDFs. Each PDF page becomes a sheet. For a DXF with paper-space layouts, choose the layouts to include.
+1. Select **Import files** and choose one or more drawings or PDFs. Each PDF page becomes a sheet. When a CAD file produces several layouts, choose the ones to include.
 2. Click a sheet to inspect its preview. Drag sheets, use the arrow buttons, or apply an automatic sort to change the output order.
 3. Select **Export PDF**. Choose **PDF book** for one file or **Separate PDFs** for one file per sheet.
 
@@ -61,4 +58,4 @@ After installing the app from source, you can use PyInstaller to bundle the app 
 ./dist/Plotset/Plotset
 ```
 
-Copy the whole `dist/Plotset` folder to run the bundled app elsewhere. It needs a Linux desktop and compatible system libraries. LibreCAD remains a separate install for DWG import. The stand-alone build was verified on x86-64 Debian 13.
+Copy the whole `dist/Plotset` folder to run the bundled app elsewhere. It needs a Linux desktop and compatible system libraries. Install a DWG converter as described above to import DWGs from this Linux build. The stand-alone build was verified on x86-64 Debian 13.

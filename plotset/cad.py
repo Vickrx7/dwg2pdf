@@ -9,7 +9,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, TemporaryFile, mkdtemp
 from threading import Lock
 from typing import TYPE_CHECKING, Iterator
 
@@ -181,57 +181,122 @@ def convert_dxf(
     return results
 
 
-def convert_dwg(
-    source: Path, directory: Path, executable: str | None = None
-) -> list[tuple[str, Path]]:
-    """Use an installed DWG-enabled LibreCAD to fit one drawing onto one sheet."""
-    source = _source_file(source)
-    command = shutil.which(os.path.expanduser(executable) if executable else "librecad")
-    if not command:
-        raise ValueError(
-            "Could not find LibreCAD. Select the executable for a build with the dwg2pdf command."
-        )
-    command = os.path.abspath(command)
-    if os.name == "nt" and Path(command).suffix.lower() in {".bat", ".cmd"}:
-        raise ValueError("Select LibreCAD.exe directly to convert DWG files.")
+def _portable_dwg2dxf() -> Path | None:
+    if os.name != "nt":
+        return None
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys.executable).parent / "LibreDWG" / "dwg2dxf.exe"
+        if bundled.is_file():
+            return bundled
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data and Path(local_app_data).is_absolute():
+        converter = Path(local_app_data) / "Plotset" / "LibreDWG" / "dwg2dxf.exe"
+        if converter.is_file():
+            return converter
+    return None
+
+
+def _run_dwg_converter(
+    argv: list[str], source: Path, output: Path, name: str, hint: str = ""
+) -> None:
+    if os.name == "nt" and Path(argv[0]).suffix.lower() in {".bat", ".cmd"}:
+        raise ValueError("Select the converter executable directly to convert DWG files.")
     environment = os.environ.copy()
     if sys.platform.startswith("linux"):
-        environment.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if name == "LibreCAD":
+            environment.setdefault("QT_QPA_PLATFORM", "offscreen")
         if getattr(sys, "frozen", False):
-            # A bundled app's private Qt libraries must stay out of LibreCAD.
+            # External converters need their own libraries in a bundled app.
             original_library_path = environment.get("LD_LIBRARY_PATH_ORIG")
             if original_library_path is None:
                 environment.pop("LD_LIBRARY_PATH", None)
             else:
                 environment["LD_LIBRARY_PATH"] = original_library_path
 
-    with _conversion_directory(directory) as work:
-        output = work / "sheet-001.pdf"
+    with TemporaryFile() as log:
         try:
             result = subprocess.run(
-                [command, "dwg2pdf", "-a", "-z", "1x1", "-o", str(output), str(source)],
-                cwd=work,
+                argv,
+                cwd=output.parent,
                 env=environment,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
+                stdout=log,
+                stderr=subprocess.STDOUT,
                 timeout=_DWG_TIMEOUT_SECONDS,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
-                f'LibreCAD did not finish converting "{source.name}" within two minutes.'
+                f'{name} did not finish converting "{source.name}" within two minutes.'
             ) from error
         except OSError as error:
-            raise OSError(f"Could not start LibreCAD: {error}") from error
+            raise OSError(f"Could not start {name}: {error}") from error
         if result.returncode != 0 or not output.is_file():
-            detail = (result.stderr.strip() or result.stdout.strip())[-700:]
-            message = (
-                f'LibreCAD could not convert "{source.name}". '
-                "Check that this build supports the dwg2pdf command."
-            )
+            end = log.seek(0, os.SEEK_END)
+            log.seek(max(0, end - 1024))
+            detail = log.read().decode("utf-8", errors="replace").strip()
+            message = f'{name} could not convert "{source.name}".'
+            if hint:
+                message = f"{message} {hint}"
             if detail:
                 message = f"{message}\n{detail}"
             raise RuntimeError(message)
+
+
+def _convert_with_libredwg(source: Path, directory: Path, command: str) -> list[tuple[str, Path]]:
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="dwg-", dir=directory) as temporary:
+        intermediate = Path(temporary).resolve() / "drawing.dxf"
+        # dwg2dxf reports recoverable warnings on stderr with a successful exit.
+        _run_dwg_converter(
+            [command, "-o", str(intermediate), str(source)], source, intermediate, "LibreDWG"
+        )
+        try:
+            sheets = convert_dxf(intermediate, directory)
+        except (ValueError, OSError, RuntimeError) as error:
+            raise RuntimeError(f'Could not render the DXF from "{source.name}": {error}') from error
+    return [(source.stem if name == "Model" else name, pdf) for name, pdf in sheets]
+
+
+def convert_dwg(
+    source: Path, directory: Path, executable: str | None = None
+) -> list[tuple[str, Path]]:
+    """Convert a DWG locally using LibreCAD or LibreDWG and the DXF renderer."""
+    source = _source_file(source)
+    if executable:
+        command = shutil.which(os.path.expanduser(executable))
+        if not command:
+            raise ValueError(
+                "Could not find the selected DWG converter. Select an installed converter "
+                "or clear the selection to use automatic discovery."
+            )
+    elif portable := _portable_dwg2dxf():
+        command = str(portable)
+    else:
+        command = shutil.which("dwg2dxf") or shutil.which("librecad")
+        if not command:
+            hint = (
+                r" Extract the official LibreDWG Windows ZIP into %LOCALAPPDATA%\Plotset\LibreDWG"
+                r" so dwg2dxf.exe and its DLLs sit in that folder."
+                if os.name == "nt" else ""
+            )
+            raise ValueError(
+                "No DWG converter was found. Select a DWG-enabled LibreCAD or LibreDWG executable."
+                + hint
+            )
+
+    command = os.path.abspath(command)
+    if Path(command).name.lower() in {"dwg2dxf", "dwg2dxf.exe"}:
+        return _convert_with_libredwg(source, directory, command)
+
+    with _conversion_directory(directory) as work:
+        output = work / "sheet-001.pdf"
+        _run_dwg_converter(
+            [command, "dwg2pdf", "-a", "-z", "1x1", "-o", str(output), str(source)],
+            source,
+            output,
+            "LibreCAD",
+            "Check that this build supports the dwg2pdf command.",
+        )
         _verify_pdf(output)
     return [(source.stem, output)]

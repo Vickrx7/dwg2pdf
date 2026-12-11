@@ -39,9 +39,8 @@ SUPPORTED = {".dwg", ".dxf", ".pdf"}
 IMPORT_FILTER = "Drawings and PDFs (*.dwg *.DWG *.dxf *.DXF *.pdf *.PDF)"
 PROJECT_FILTER = "Plotset projects (*.plotset)"
 DRAWING_NOTE = (
-    "DWG import creates one fit-to-page PDF per drawing. "
-    "Check the preview and use an AutoCAD-plotted PDF when you need exact scale, "
-    "paper-space layouts, or plot styles."
+    "DWG sheets are fit to the page. Check the preview for fonts, references, "
+    "and plot styles. Import a PDF plotted from AutoCAD for an exact plotted scale."
 )
 
 
@@ -223,7 +222,8 @@ class MainWindow(QWidget):
         self.add_action(menu, "Save project…", self.save_set, QKeySequence.StandardKey.Save)
         self.add_action(menu, "Save project as…", lambda: self.save_set(save_as=True), QKeySequence.StandardKey.SaveAs)
         menu.addSeparator()
-        self.add_action(menu, "Set LibreCAD executable…", self.choose_converter)
+        self.add_action(menu, "Select DWG converter…", self.choose_converter)
+        self.add_action(menu, "Use default DWG converter", self.reset_converter)
         self.project_actions.setMenu(menu)
         heading.addWidget(self.project_actions)
         root.addWidget(toolbar)
@@ -459,16 +459,20 @@ class MainWindow(QWidget):
         self.import_files([Path(path) for path in paths])
 
     def choose_converter(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose the LibreCAD executable")
+        path, _ = QFileDialog.getOpenFileName(self, "Choose dwg2dxf or a DWG-enabled LibreCAD executable")
         if path:
             self.settings.setValue("librecad", path)
-            self.status_text = "LibreCAD set to " + Path(path).name
-            self.update_controls()
+            self.set_status("Selected DWG converter: " + Path(path).name)
+
+    def reset_converter(self):
+        self.settings.remove("librecad")
+        self.set_status("Using the default DWG converter.")
 
     def import_files(self, paths: list[Path]):
         if not paths or self.job is not None:
             return
-        converter = os.environ.get("PLOTSET_LIBRECAD") or self.settings.value("librecad", "", str)
+        selected = self.settings.value("librecad", "", str)
+        converter = os.environ.get("PLOTSET_LIBRECAD") or (selected if Path(selected).is_file() else None)
         root = Path(self.cache.name)
         import_root = Path(mkdtemp(prefix="import-", dir=root))
 
@@ -510,7 +514,7 @@ class MainWindow(QWidget):
         results, errors = result
         added = []
         for source, sheets in results:
-            if source.suffix.lower() == ".dxf" and len(sheets) > 1:
+            if source.suffix.lower() in {".dwg", ".dxf"} and len(sheets) > 1:
                 choices = LayoutDialog(source, sheets, self)
                 if choices.exec() != QDialog.DialogCode.Accepted:
                     continue
@@ -712,6 +716,10 @@ def main() -> int:
     app.setStyleSheet(STYLE)
     window = MainWindow()
     window.show()
+    if len(sys.argv) == 4 and sys.argv[1] == "--smoke-test":
+        from .smoke import run
+
+        return run(app, window, Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     paths = [Path(arg).resolve() for arg in sys.argv[1:] if not arg.startswith("-")]
     if len(paths) == 1 and paths[0].suffix.lower() == ".plotset":
         QTimer.singleShot(0, lambda: window.load_set(paths[0]))

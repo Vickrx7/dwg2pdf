@@ -1,10 +1,10 @@
-name: Windows x64 offline kit
+name: Plotset portable Windows x64
 
 on:
   workflow_dispatch:
   push:
     tags:
-      - plotset-v0.1.1-win312
+      - 'plotset-v*-win312'
 
 permissions:
   contents: write
@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-and-release:
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -22,122 +22,185 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: refs/tags/plotset-v0.1.1-win312
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
           architecture: x64
 
-      - name: Build the offline wheel kit
+      - name: Prepare build diagnostics
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $kit = Join-Path $env:RUNNER_TEMP 'plotset-offline'
-          $wheels = Join-Path $kit 'wheels'
-          New-Item -ItemType Directory -Path $wheels | Out-Null
-          python -m pip wheel --only-binary=:all: --wheel-dir $wheels .
+          @'
+          function Invoke-Checked([string] $File, [string[]] $Arguments) {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $output = & $File @Arguments 2>&1
+            $code = $LASTEXITCODE
+            $output | Write-Output
+            if ($code -ne 0) {
+              $detail = ($output | Select-Object -Last 16) -join [Environment]::NewLine
+              throw "Exit code $code. $detail"
+            }
+          }
+
+          function Write-FailureAnnotation([string] $Stage, [object] $Failure) {
+            $message = $Failure.Exception.Message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$Stage failed. $message"
+          }
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1') -Encoding utf8
+
+      - name: Freeze Plotset and its Python dependencies
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1')
+          try {
+            $venv = Join-Path $env:RUNNER_TEMP 'plotset-build-venv'
+            $dist = Join-Path $env:RUNNER_TEMP 'plotset-dist'
+            $work = Join-Path $env:RUNNER_TEMP 'plotset-build'
+            Invoke-Checked python @('-m', 'venv', $venv)
+            $python = Join-Path $venv 'Scripts/python.exe'
+            Invoke-Checked $python @('-m', 'pip', 'install', '--only-binary=:all:', '.', 'pyinstaller==6.22.3', 'PySide6==6.12.1')
+            Invoke-Checked $python @('-m', 'pip', 'check')
+            Invoke-Checked $python @(
+              '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--name', 'Plotset',
+              '--paths', $env:GITHUB_WORKSPACE, '--distpath', $dist, '--workpath', $work, '--specpath', $work,
+              (Join-Path $env:GITHUB_WORKSPACE 'plotset/__main__.py')
+            )
+
+            $bundle = Join-Path $dist 'Plotset'
+            if (-not (Test-Path -LiteralPath (Join-Path $bundle 'Plotset.exe') -PathType Leaf)) {
+              throw 'PyInstaller did not produce Plotset.exe.'
+            }
+
+            # The app uses the system input method and does not need Qt Virtual Keyboard.
+            $qt = Join-Path $bundle '_internal/PySide6'
+            $virtualKeyboard = 'qtvirtualkeyboardplugin.dll', 'Qt6VirtualKeyboard.dll', 'Qt6VirtualKeyboardQml.dll'
+            Get-ChildItem -LiteralPath $qt -File -Recurse |
+              Where-Object { $_.Name -in $virtualKeyboard } |
+              ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+          } catch {
+            Write-FailureAnnotation 'Plotset freeze' $_
+            throw
+          }
 
           @'
-          Plotset offline kit for Windows x64
+          Plotset for Windows x64
 
-          Install 64-bit Python 3.12 before using this kit.
-          Extract the ZIP and open PowerShell in the folder containing wheels.
+          Extract the entire archive to a folder where you can save files.
+          Open Plotset.exe from that folder. Keep _internal and LibreDWG next to it.
+          Run Create Plotset Shortcut.cmd to add a shortcut to your desktop.
 
-          py -3.12 -m venv .venv
-          .\.venv\Scripts\python.exe -m pip --isolated install --no-index --only-binary=:all: --find-links .\wheels plotset==0.1.1
-          .\.venv\Scripts\plotset.exe
+          Use Import files to add DWG, DXF, and PDF files. Select a sheet to preview,
+          arrange sheets in the left pane, then export an ordered PDF book or
+          individual sheets. Conversion and export run locally.
 
-          Run the last command whenever you want to open Plotset again.
-          DWG import also needs a separately installed DWG-enabled LibreCAD.
-          Use Project > Set LibreCAD executable in Plotset to select LibreCAD.exe.
-          https://github.com/LibreCAD/LibreCAD/releases/tag/continuous
-          '@ | Set-Content -LiteralPath (Join-Path $kit 'README.txt') -Encoding utf8
+          The LibreDWG converter is included. Review the preview for CAD drawings
+          with external references, custom fonts, or complex paper-space layouts.
+          '@ | Set-Content -LiteralPath (Join-Path $bundle 'README.txt') -Encoding utf8
 
-      - name: Verify offline install, preview, and export on Windows
+      - name: Add the bundled LibreDWG converter
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1')
+          try {
+            $python = Join-Path $env:RUNNER_TEMP 'plotset-build-venv/Scripts/python.exe'
+            $bundle = Join-Path $env:RUNNER_TEMP 'plotset-dist/Plotset'
+            Invoke-Checked $python @('packaging/stage-libredwg.py', $bundle)
+          } catch {
+            Write-FailureAnnotation 'LibreDWG staging' $_
+            throw
+          }
+
+      - name: Collect source and third-party notices
+        run: |
+          . (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1')
+          try {
+            $python = Join-Path $env:RUNNER_TEMP 'plotset-build-venv/Scripts/python.exe'
+            $bundle = Join-Path $env:RUNNER_TEMP 'plotset-dist/Plotset'
+            Invoke-Checked $python @('packaging/collect_notices.py', $bundle, '--project-root', $env:GITHUB_WORKSPACE)
+            Copy-Item -LiteralPath 'packaging/Create Plotset Shortcut.cmd' -Destination $bundle
+          } catch {
+            Write-FailureAnnotation 'Notices and source staging' $_
+            throw
+          }
+
+      - name: Archive the portable application
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'plotset-dist/Plotset'
+          $archive = Join-Path $env:RUNNER_TEMP 'Plotset-Windows-x64.zip'
+          Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $archive
+
+      - name: Verify the portable application from a fresh extraction
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $wheels = Join-Path $env:RUNNER_TEMP 'plotset-offline/wheels'
-          $venv = Join-Path $env:RUNNER_TEMP 'plotset-smoke'
-          python -m venv $venv
-          $python = Join-Path $venv 'Scripts/python.exe'
-          function Confirm-OfflinePip([string[]] $Arguments) {
-            $PSNativeCommandUseErrorActionPreference = $false
-            $log = & $python -m pip @Arguments 2>&1
-            $code = $LASTEXITCODE
-            $log | Write-Output
-            if ($code -ne 0) {
-              $reason = ($log | Select-Object -Last 5) -join ' '
-              Write-Output "::error::Offline pip failed ($code). $reason"
-              throw 'Offline pip verification failed.'
+          . (Join-Path $env:RUNNER_TEMP 'PlotsetBuild.ps1')
+          try {
+            $archive = Join-Path $env:RUNNER_TEMP 'Plotset-Windows-x64.zip'
+            $relocated = Join-Path $env:RUNNER_TEMP 'Plotset relocated application'
+            $validation = Join-Path $env:RUNNER_TEMP 'Plotset smoke output'
+            Expand-Archive -LiteralPath $archive -DestinationPath $relocated
+            New-Item -ItemType Directory -Path $validation | Out-Null
+            $exe = Join-Path $relocated 'Plotset.exe'
+
+            $desktop = [Environment]::GetFolderPath('DesktopDirectory', 'Create')
+            Push-Location -LiteralPath $relocated
+            try {
+              Invoke-Checked $env:ComSpec @('/d', '/c', 'call "Create Plotset Shortcut.cmd" <nul')
+            } finally {
+              Pop-Location
             }
+            $link = Join-Path $desktop 'Plotset.lnk'
+            if (-not (Test-Path -LiteralPath $link -PathType Leaf)) {
+              throw 'The shortcut helper did not create Plotset.lnk.'
+            }
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($link)
+            if ($shortcut.TargetPath -ne $exe -or $shortcut.WorkingDirectory -ne $relocated) {
+              throw "Unexpected shortcut target or folder. Target: $($shortcut.TargetPath). Folder: $($shortcut.WorkingDirectory)"
+            }
+
+            $fixture = Join-Path $validation 'R2018 Line.dwg'
+            Invoke-WebRequest 'https://raw.githubusercontent.com/LibreDWG/libredwg/7121ef387234052749075c79eff025678791dfeb/test/test-data/2018/Line.dwg' -OutFile $fixture
+            if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne '1f4edd4c11aaf28b3295fd69fa59376f9cb911c637aa47a6073408ecac4797a3') {
+              throw 'The R2018 DWG test fixture did not match its pinned SHA-256.'
+            }
+
+            # Launch the relocated executable without the build environment on PATH.
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $env:LOCALAPPDATA = Join-Path $validation 'LocalAppData'
+            New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
+            Remove-Item Env:PYTHONHOME, Env:PYTHONPATH, Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+            $process = Start-Process -FilePath $exe -WorkingDirectory $validation -PassThru `
+              -ArgumentList ('--smoke-test "{0}" "{1}"' -f $fixture, $validation)
+            if (-not $process.WaitForExit(240000)) {
+              Stop-Process -Id $process.Id -Force
+              throw 'The relocated Plotset smoke test timed out.'
+            }
+            $report = Join-Path $validation 'smoke-result.txt'
+            $result = if (Test-Path -LiteralPath $report -PathType Leaf) {
+              Get-Content -LiteralPath $report -Raw
+            } else {
+              'Plotset did not write a smoke report.'
+            }
+            Write-Output $result
+            if ($process.ExitCode -ne 0 -or $result -notmatch '(?m)^PASS\b') {
+              throw "The relocated Plotset executable failed (exit code $($process.ExitCode)). $result"
+            }
+            $book = Get-Item -LiteralPath (Join-Path $validation 'book.pdf')
+            $sheets = @(Get-ChildItem -LiteralPath (Join-Path $validation 'sheets') -Filter '*.pdf' -File)
+            if ($book.Length -eq 0 -or $sheets.Count -lt 1 -or ($sheets | Where-Object { $_.Length -eq 0 })) {
+              throw 'The relocated Plotset smoke test did not write the book and sheet PDFs.'
+            }
+          } catch {
+            Write-FailureAnnotation 'Portable Windows smoke test' $_
+            throw
           }
-          Confirm-OfflinePip @('--isolated', 'install', '--no-index', '--only-binary=:all:', '--find-links', $wheels, 'plotset==0.1.1')
-          Confirm-OfflinePip @('check')
-          if (-not (Test-Path -LiteralPath (Join-Path $venv 'Scripts/plotset.exe'))) {
-            throw 'The installed wheel did not create the Plotset launcher.'
-          }
 
-          @'
-          import sys
-          import traceback
-          def report_error(exc_type, error, tb):
-              traceback.print_exception(exc_type, error, tb)
-              frames = traceback.extract_tb(tb)
-              frame = frames[-1] if frames else None
-              location = f"{frame.name}:{frame.lineno}" if frame else "startup"
-              message = str(error).replace(chr(10), " ").replace(chr(13), " ")
-              print(f"::error::{location}: {exc_type.__name__}: {message}", flush=True)
-          sys.excepthook = report_error
-          from pathlib import Path
-          from tempfile import TemporaryDirectory
-
-          import ezdxf
-          from pypdf import PdfReader
-          from PySide6.QtWidgets import QApplication
-
-          from plotset.app import MainWindow, STYLE
-          from plotset.cad import convert_dxf
-          from plotset.documents import pdf_sheets, write_book
-
-          app = QApplication([])
-          app.setStyleSheet(STYLE)
-          window = MainWindow()
-          window.show()
-          app.processEvents()
-          assert window.isVisible(), "Plotset window did not open."
-          with TemporaryDirectory() as temp:
-              work = Path(temp)
-              source = work / "Test drawing.dxf"
-              drawing = ezdxf.new()
-              drawing.modelspace().add_line((0, 0), (40, 30))
-              drawing.saveas(source)
-              [(title, pdf)] = convert_dxf(source, work)
-              sheets = pdf_sheets(source, pdf, title)
-              window.replace_sheets(sheets)
-              app.processEvents()
-              assert not window.preview.paper.pixmap().isNull(), "PDF preview did not render."
-              book = work / "Test book.pdf"
-              write_book(window.sheets(), book)
-              with book.open("rb") as stream:
-                  assert len(PdfReader(stream).pages) == 1, "The exported book has the wrong page count."
-              window.preview.show_sheet(None)
-              moved = pdf.with_name("released.pdf")
-              pdf.rename(moved)
-              moved.rename(pdf)
-              window.update_selection()
-              assert window.close(), "Plotset did not close the preview."
-              pdf.unlink()
-          print("Offline Windows install, desktop preview, DXF conversion, and PDF export passed.")
-          '@ | & $python -I -
-
-      - name: Package and publish the release asset
+      - name: Publish the verified portable ZIP
+        if: success() && github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $kit = Join-Path $env:RUNNER_TEMP 'plotset-offline'
-          $archive = Join-Path $env:RUNNER_TEMP 'windows-offline.zip'
-          Compress-Archive -Path (Join-Path $kit '*') -DestinationPath $archive
-          gh release create plotset-v0.1.1-win312 $archive --verify-tag --title 'Plotset 0.1.1 Windows x64 offline kit' --notes 'Extract the ZIP and follow README.txt. Requires Windows x64 and 64-bit Python 3.12. DWG conversion uses a separately installed LibreCAD build.'
+          $archive = Join-Path $env:RUNNER_TEMP 'Plotset-Windows-x64.zip'
+          $version = $env:GITHUB_REF_NAME -replace '^plotset-v', '' -replace '-win312$', ''
+          gh release create $env:GITHUB_REF_NAME $archive --verify-tag --title "Plotset $version Windows x64" --notes 'Extract the ZIP and open Plotset.exe. Includes the local DWG converter, DXF rendering, and PDF export.'
