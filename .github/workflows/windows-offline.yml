@@ -1,0 +1,114 @@
+name: Windows x64 offline kit
+
+on:
+  push:
+    tags:
+      - plotset-v0.1.0-win312
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PIP_NO_INPUT: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Build the offline wheel kit
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $kit = Join-Path $env:RUNNER_TEMP 'plotset-offline'
+          $wheels = Join-Path $kit 'wheels'
+          New-Item -ItemType Directory -Path $wheels | Out-Null
+          python -m pip wheel --only-binary=:all: --wheel-dir $wheels .
+
+          @'
+          Plotset offline kit for Windows x64
+
+          Install 64-bit Python 3.12 before using this kit.
+          Extract the ZIP and open PowerShell in the folder containing wheels.
+
+          py -3.12 -m venv .venv
+          .\.venv\Scripts\python.exe -m pip --isolated install --no-index --only-binary=:all: --find-links .\wheels plotset==0.1.0
+          .\.venv\Scripts\plotset.exe
+
+          Run the last command whenever you want to open Plotset again.
+          DWG import also needs a separately installed DWG-enabled LibreCAD.
+          Use Project > Set LibreCAD executable in Plotset to select LibreCAD.exe.
+          https://github.com/LibreCAD/LibreCAD/releases/tag/continuous
+          '@ | Set-Content -LiteralPath (Join-Path $kit 'README.txt') -Encoding utf8
+
+      - name: Verify offline install, preview, and export on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $wheels = Join-Path $env:RUNNER_TEMP 'plotset-offline/wheels'
+          $venv = Join-Path $env:RUNNER_TEMP 'plotset-smoke'
+          python -m venv $venv
+          $python = Join-Path $venv 'Scripts/python.exe'
+          & $python -m pip --isolated install --no-index --only-binary=:all: --find-links $wheels plotset==0.1.0
+          & $python -m pip check
+          if (-not (Test-Path -LiteralPath (Join-Path $venv 'Scripts/plotset.exe'))) {
+            throw 'The installed wheel did not create the Plotset launcher.'
+          }
+
+          @'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          import ezdxf
+          from pypdf import PdfReader
+          from PySide6.QtWidgets import QApplication
+
+          from plotset.app import MainWindow, STYLE
+          from plotset.cad import convert_dxf
+          from plotset.documents import pdf_sheets, write_book
+
+          app = QApplication([])
+          app.setStyleSheet(STYLE)
+          window = MainWindow()
+          window.show()
+          app.processEvents()
+          assert window.isVisible(), "Plotset window did not open."
+          with TemporaryDirectory() as temp:
+              work = Path(temp)
+              source = work / "Test drawing.dxf"
+              drawing = ezdxf.new()
+              drawing.modelspace().add_line((0, 0), (40, 30))
+              drawing.saveas(source)
+              [(title, pdf)] = convert_dxf(source, work)
+              sheets = pdf_sheets(source, pdf, title)
+              window.replace_sheets(sheets)
+              app.processEvents()
+              assert not window.preview.paper.pixmap().isNull(), "PDF preview did not render."
+              book = work / "Test book.pdf"
+              write_book(window.sheets(), book)
+              with book.open("rb") as stream:
+                  assert len(PdfReader(stream).pages) == 1, "The exported book has the wrong page count."
+              window.close()
+          print("Offline Windows install, desktop preview, DXF conversion, and PDF export passed.")
+          '@ | & $python -I -
+
+      - name: Package and publish the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $kit = Join-Path $env:RUNNER_TEMP 'plotset-offline'
+          $archive = Join-Path $env:RUNNER_TEMP 'windows-offline.zip'
+          Compress-Archive -Path (Join-Path $kit '*') -DestinationPath $archive
+          gh release create $env:GITHUB_REF_NAME $archive --verify-tag --title 'Plotset 0.1.0 Windows x64 offline kit' --notes 'Extract the ZIP and follow README.txt. Requires Windows x64 and 64-bit Python 3.12. DWG conversion uses a separately installed LibreCAD build.'
