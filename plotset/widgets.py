@@ -1,7 +1,7 @@
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QFile, QIODevice, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
@@ -142,6 +142,7 @@ class PagePreview(QScrollArea):
         self.paper.setObjectName("pagePaper")
         self.setWidget(self.paper)
         self.document = QPdfDocument(self)
+        self.pdf_file = QFile(self)
         self.sheet = None
         self.zoom = 1.0
         self.refresh = QTimer(self, singleShot=True, interval=75)
@@ -152,8 +153,15 @@ class PagePreview(QScrollArea):
         prior = self.sheet
         if self.document.status() != QPdfDocument.Status.Ready or prior is None or sheet is None or prior.pdf != sheet.pdf:
             self.document.close()
+            self.pdf_file.close()
             if sheet is not None:
-                self.document.load(str(sheet.pdf))
+                # Loading by filename leaves Qt's own file handle open after close().
+                self.pdf_file.setFileName(str(sheet.pdf))
+                if self.pdf_file.open(QIODevice.OpenModeFlag.ReadOnly):
+                    self.document.load(self.pdf_file)
+                    if self.document.status() != QPdfDocument.Status.Ready:
+                        self.document.close()
+                        self.pdf_file.close()
         self.sheet = sheet
         self.render()
 
