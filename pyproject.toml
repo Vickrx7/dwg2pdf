@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plotset"
+version = "0.1.0"
+description = "Arrange CAD and PDF sheets and export drawing sets locally."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.8,<7",
+    "ezdxf>=1.4,<2",
+    "matplotlib>=3.8,<4",
+    "pypdf>=5,<7",
+]
+
+[project.gui-scripts]
+plotset = "plotset.app:main"
+
+[tool.setuptools.packages.find]
+include = ["plotset*"]
